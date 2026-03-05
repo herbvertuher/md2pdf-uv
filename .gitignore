@@ -1,0 +1,6 @@
+.DS_Store
+.venv
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
