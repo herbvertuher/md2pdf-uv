@@ -1,14 +1,18 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["markdown", "weasyprint"]
+# ///
 """
-Конвертер Markdown → PDF із підтримкою зображень.
+Markdown → PDF converter with image support.
 
-Використання:
-    python md_to_pdf.py              # обробляє всі .md з папки input/ → output/
-    python md_to_pdf.py file.md      # один файл (PDF поруч із ним)
-    python md_to_pdf.py file.md -o out.pdf
+Usage:
+    uv run md_to_pdf.py              # converts every .md in input/ → output/
+    uv run md_to_pdf.py file.md      # single file (PDF is saved next to it)
+    uv run md_to_pdf.py file.md -o out.pdf
 
-Залежності:
-    pip install markdown weasyprint
+uv installs the Python dependencies itself (see the "script" block above).
+System dependencies: Pango and fonts (brew install weasyprint / apt / dnf).
 """
 
 import argparse
@@ -17,10 +21,11 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
-# На macOS бібліотеки Homebrew (pango, cairo, glib) не потрапляють у dyld-шлях
-# автоматично при запуску через standalone Python (uv/pyenv тощо).
-# Якщо DYLD_LIBRARY_PATH ще не містить /opt/homebrew/lib — перезапускаємо себе з ним.
+# On macOS, Homebrew libraries (pango, cairo, glib) are not on the dyld path
+# by default when running under a standalone Python (uv, pyenv, etc.).
+# If DYLD_LIBRARY_PATH does not include /opt/homebrew/lib yet, re-exec with it set.
 if sys.platform == "darwin":
     homebrew_lib = "/opt/homebrew/lib"
     dyld = os.environ.get("DYLD_LIBRARY_PATH", "")
@@ -28,13 +33,17 @@ if sys.platform == "darwin":
         os.environ["DYLD_LIBRARY_PATH"] = homebrew_lib + (":" + dyld if dyld else "")
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
+# Imported here on purpose: weasyprint looks up Pango at import time, so the DYLD path must already be set
+import markdown  # noqa: E402
+from weasyprint import HTML  # noqa: E402
+
 
 INPUT_DIR = Path("input")
 OUTPUT_DIR = Path("output")
 
 
 # ──────────────────────────────────────────────
-# Вбудовуємо зображення як base64, щоб PDF їх знайшов
+# Embed images as base64 so they always end up in the PDF
 # ──────────────────────────────────────────────
 def embed_images(html: str, base_dir: Path) -> str:
     mime_map = {
@@ -43,23 +52,22 @@ def embed_images(html: str, base_dir: Path) -> str:
     }
 
     def replacer(match):
-        src = match.group(1)
+        prefix, src = match.groups()
         if src.startswith("data:") or src.startswith("http://") or src.startswith("https://"):
             return match.group(0)
-        img_path = (base_dir / src).resolve()
-        if not img_path.exists():
-            print(f"  [!] Зображення не знайдено: {img_path}", file=sys.stderr)
-            return match.group(0)
+        img_path = (base_dir / unquote(src)).resolve()
+        assert img_path.is_file(), f"Image not found: {img_path}"
         mime = mime_map.get(img_path.suffix.lower().lstrip("."), "png")
         b64 = base64.b64encode(img_path.read_bytes()).decode()
         print(f"  ✓ {img_path.name}")
-        return f'src="data:image/{mime};base64,{b64}"'
+        return f'{prefix}"data:image/{mime};base64,{b64}"'
 
-    return re.sub(r'src="([^"]*)"', replacer, html)
+    # Match <img> tags only: src="..." mentioned in a code sample must not trip the assert
+    return re.sub(r'(<img\b[^>]*?\bsrc=)"([^"]*)"', replacer, html)
 
 
 # ──────────────────────────────────────────────
-# HTML-шаблон
+# HTML template
 # ──────────────────────────────────────────────
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html>
@@ -114,15 +122,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
 
 # ──────────────────────────────────────────────
-# Конвертація одного файлу
+# Convert a single file
 # ──────────────────────────────────────────────
 def md_to_pdf(md_path: Path, pdf_path: Path):
     print(f"\n📄 {md_path.name}  →  {pdf_path}")
-
-    try:
-        import markdown
-    except ImportError:
-        sys.exit("Помилка: pip install markdown")
 
     md_text = md_path.read_text(encoding="utf-8")
 
@@ -139,32 +142,28 @@ def md_to_pdf(md_path: Path, pdf_path: Path):
 
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
 
-    try:
-        from weasyprint import HTML
-        HTML(string=html).write_pdf(str(pdf_path))
-        print(f"  ✅ Збережено")
-    except ImportError:
-        sys.exit("Помилка: pip install weasyprint")
+    HTML(string=html).write_pdf(str(pdf_path))
+    print("  ✅ Saved")
 
 
 # ──────────────────────────────────────────────
-# Пакетна обробка input/ → output/
+# Batch mode: input/ → output/
 # ──────────────────────────────────────────────
 def batch():
     if not INPUT_DIR.exists():
-        sys.exit(f"Папка '{INPUT_DIR}' не знайдена.")
+        sys.exit(f"Folder '{INPUT_DIR}' not found.")
 
     md_files = sorted(INPUT_DIR.rglob("*.md"))
     if not md_files:
-        sys.exit(f"У папці '{INPUT_DIR}' не знайдено .md файлів.")
+        sys.exit(f"No .md files found in '{INPUT_DIR}'.")
 
-    print(f"Знайдено файлів: {len(md_files)}")
+    print(f"Files found: {len(md_files)}")
     for md_file in md_files:
         rel = md_file.relative_to(INPUT_DIR)
         pdf_path = OUTPUT_DIR / rel.with_suffix(".pdf")
         md_to_pdf(md_file, pdf_path)
 
-    print(f"\nГотово! PDF у папці '{OUTPUT_DIR}'")
+    print(f"\nDone! PDFs are in '{OUTPUT_DIR}'")
 
 
 # ──────────────────────────────────────────────
@@ -172,29 +171,29 @@ def batch():
 # ──────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(
-        description="Конвертує Markdown у PDF (з підтримкою зображень).",
+        description="Convert Markdown to PDF (with image support).",
         epilog=(
-            "Без аргументів: обробляє всі .md з папки input/ → output/\n"
-            "З аргументами:  python md_to_pdf.py file.md [-o out.pdf]"
+            "No arguments:    converts every .md in input/ → output/\n"
+            "With arguments:  uv run md_to_pdf.py file.md [-o out.pdf]"
         ),
         formatter_class=argparse.RawTextHelpFormatter,
     )
-    parser.add_argument("input", nargs="*", help=".md файл(и) для конвертації")
-    parser.add_argument("-o", "--output", help="Шлях до вихідного PDF (тільки для одного файлу)")
+    parser.add_argument("input", nargs="*", help=".md file(s) to convert")
+    parser.add_argument("-o", "--output", help="Output PDF path (single input file only)")
     args = parser.parse_args()
 
     if not args.input:
-        # режим за замовчуванням: input/ → output/
+        # default mode: input/ → output/
         batch()
         return
 
     if args.output and len(args.input) > 1:
-        sys.exit("Опція -o підтримується лише для одного файлу.")
+        sys.exit("Option -o supports a single input file only.")
 
     for path_str in args.input:
         md_file = Path(path_str).resolve()
         if not md_file.exists():
-            print(f"[!] Не знайдено: {md_file}", file=sys.stderr)
+            print(f"[!] Not found: {md_file}", file=sys.stderr)
             continue
         if args.output:
             pdf_path = Path(args.output)
