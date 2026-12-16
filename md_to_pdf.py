@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["markdown", "weasyprint"]
+# dependencies = ["markdown", "pypandoc_binary", "typst"]
 # ///
 """
 Markdown → PDF converter with image support.
@@ -11,31 +11,20 @@ Usage:
     uv run md_to_pdf.py file.md      # single file (PDF is saved next to it)
     uv run md_to_pdf.py file.md -o out.pdf
 
-uv installs the Python dependencies itself (see the "script" block above).
-System dependencies: Pango and fonts (brew install weasyprint / apt / dnf).
+uv installs the dependencies itself (see the "script" block above).
+Pandoc, Typst and the fonts ship inside the wheels, so no system packages are needed.
 """
 
 import argparse
-import base64
-import os
 import re
 import sys
+from html import escape, unescape
 from pathlib import Path
 from urllib.parse import unquote
 
-# On macOS, Homebrew libraries (pango, cairo, glib) are not on the dyld path
-# by default when running under a standalone Python (uv, pyenv, etc.).
-# If DYLD_LIBRARY_PATH does not include /opt/homebrew/lib yet, re-exec with it set.
-if sys.platform == "darwin":
-    homebrew_lib = "/opt/homebrew/lib"
-    dyld = os.environ.get("DYLD_LIBRARY_PATH", "")
-    if homebrew_lib not in dyld.split(":"):
-        os.environ["DYLD_LIBRARY_PATH"] = homebrew_lib + (":" + dyld if dyld else "")
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-
-# Imported here on purpose: weasyprint looks up Pango at import time, so the DYLD path must already be set
-import markdown  # noqa: E402
-from weasyprint import HTML  # noqa: E402
+import markdown
+import pypandoc
+import typst
 
 
 INPUT_DIR = Path("input")
@@ -43,82 +32,45 @@ OUTPUT_DIR = Path("output")
 
 
 # ──────────────────────────────────────────────
-# Embed images as base64 so they always end up in the PDF
+# Make image paths absolute and check that every file exists
 # ──────────────────────────────────────────────
-def embed_images(html: str, base_dir: Path) -> str:
-    mime_map = {
-        "jpg": "jpeg", "jpeg": "jpeg", "png": "png",
-        "gif": "gif", "svg": "svg+xml", "webp": "webp",
-    }
-
+def resolve_images(html: str, base_dir: Path) -> str:
     def replacer(match):
         prefix, src = match.groups()
-        if src.startswith("data:") or src.startswith("http://") or src.startswith("https://"):
-            return match.group(0)
-        img_path = (base_dir / unquote(src)).resolve()
+        assert not src.startswith(("http://", "https://")), f"Remote images are not supported: {src}"
+        img_path = (base_dir / unquote(unescape(src))).resolve()
         assert img_path.is_file(), f"Image not found: {img_path}"
-        mime = mime_map.get(img_path.suffix.lower().lstrip("."), "png")
-        b64 = base64.b64encode(img_path.read_bytes()).decode()
         print(f"  ✓ {img_path.name}")
-        return f'{prefix}"data:image/{mime};base64,{b64}"'
+        return f'{prefix}"{escape(str(img_path))}"'
 
     # Match <img> tags only: src="..." mentioned in a code sample must not trip the assert
     return re.sub(r'(<img\b[^>]*?\bsrc=)"([^"]*)"', replacer, html)
 
 
 # ──────────────────────────────────────────────
-# HTML template
+# Typst styles
 # ──────────────────────────────────────────────
-HTML_TEMPLATE = """<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-  body {{
-    font-family: "DejaVu Sans", "Liberation Sans", Arial, sans-serif;
-    font-size: 13px;
-    line-height: 1.6;
-    max-width: 800px;
-    margin: 40px auto;
-    color: #222;
-    padding: 0 20px;
-  }}
-  h1, h2, h3, h4, h5, h6 {{ color: #111; margin-top: 1.4em; margin-bottom: 0.4em; }}
-  h1 {{ font-size: 2em; border-bottom: 2px solid #ddd; padding-bottom: 6px; }}
-  h2 {{ font-size: 1.5em; border-bottom: 1px solid #eee; padding-bottom: 4px; }}
-  code {{
-    background: #f5f5f5;
-    padding: 2px 5px;
-    border-radius: 3px;
-    font-family: "DejaVu Sans Mono", "Courier New", monospace;
-    font-size: 0.9em;
-  }}
-  pre {{
-    background: #f5f5f5;
-    border-left: 4px solid #ccc;
-    padding: 12px 16px;
-    overflow-x: auto;
-    border-radius: 4px;
-  }}
-  pre code {{ background: none; padding: 0; }}
-  blockquote {{
-    border-left: 4px solid #aaa;
-    margin: 0;
-    padding: 4px 16px;
-    color: #555;
-  }}
-  table {{ border-collapse: collapse; width: 100%; margin: 1em 0; }}
-  th, td {{ border: 1px solid #ccc; padding: 6px 10px; text-align: left; }}
-  th {{ background: #f0f0f0; font-weight: bold; }}
-  img {{ max-width: 100%; height: auto; display: block; margin: 1em auto; }}
-  a {{ color: #0366d6; }}
-  hr {{ border: none; border-top: 1px solid #ddd; margin: 2em 0; }}
-</style>
-</head>
-<body>
-{content}
-</body>
-</html>"""
+TYPST_STYLE = """
+#set page(paper: "a4", margin: 2cm, numbering: "1")
+#set text(font: "Libertinus Serif", size: 11pt, fill: rgb("#222"))
+#set par(leading: 0.7em)
+#set table(stroke: 0.5pt + rgb("#ccc"), inset: 6pt, fill: (_, y) => if y == 0 { rgb("#f0f0f0") })
+#show table.cell.where(y: 0): strong
+#show table: set align(left)
+#show figure: set block(breakable: true)
+#show heading: set block(above: 1.4em, below: 0.8em)
+#show raw.where(block: true): it => block(
+  width: 100%, fill: rgb("#f5f5f5"), inset: 10pt, stroke: (left: 3pt + rgb("#ccc")), it,
+)
+#show quote.where(block: true): it => block(
+  inset: (left: 12pt, y: 4pt), stroke: (left: 3pt + rgb("#aaa")), text(fill: rgb("#555"), it.body),
+)
+// Render links to missing anchors as plain text instead of failing
+#show link: it => if type(it.dest) == label and query(it.dest).len() == 0 { it.body } else {
+  text(fill: rgb("#0366d6"), it)
+}
+#let horizontalrule = line(length: 100%, stroke: 0.5pt + rgb("#ddd"))
+"""
 
 
 # ──────────────────────────────────────────────
@@ -137,12 +89,13 @@ def md_to_pdf(md_path: Path, pdf_path: Path):
         extensions.remove("nl2br")
         body = markdown.markdown(md_text, extensions=extensions)
 
-    html = HTML_TEMPLATE.format(content=body)
-    html = embed_images(html, md_path.parent)
+    body = resolve_images(body, md_path.parent)
+    source = TYPST_STYLE + pypandoc.convert_text(body, "typst", format="html")
 
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
 
-    HTML(string=html).write_pdf(str(pdf_path))
+    # root="/" lets Typst read images by absolute path
+    pdf_path.write_bytes(typst.compile(source.encode(), root="/"))
     print("  ✅ Saved")
 
 
