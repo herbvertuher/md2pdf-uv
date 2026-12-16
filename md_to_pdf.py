@@ -54,9 +54,32 @@ TYPST_STYLE = """
 #set page(paper: "a4", margin: 2cm, numbering: "1")
 #set text(font: "Libertinus Serif", size: 11pt, fill: rgb("#222"))
 #set par(leading: 0.7em)
-#set table(stroke: 0.5pt + rgb("#ccc"), inset: 6pt, fill: (_, y) => if y == 0 { rgb("#f0f0f0") })
-#show table.cell.where(y: 0): strong
+#set table(stroke: 0.5pt + rgb("#ccc"), inset: 0.5em, fill: (_, y) => if y == 0 { rgb("#f0f0f0") })
+#show table.cell.where(y: 0): set text(weight: "bold")
 #show table: set align(left)
+// The more columns, the smaller the text: 10pt for up to 6 columns, 6.5pt for 13 and more
+#show table: it => {
+  set text(size: calc.clamp(13 - it.columns.len() / 2, 6.5, 10) * 1pt)
+  it
+}
+// Typst never breaks a word without spaces, so a long one would overlap the next cell.
+// Break such words after _ / . - etc. If a part is still too wide, hyphenate Cyrillic
+// and split anything else at any character.
+#show table.cell: it => layout(cell => {
+  let room = cell.width - 1em.to-absolute() // minus the left and right inset
+  let fits(body) = measure(body).width <= room
+  // Shorter words always fit: a character is at most about 1em wide
+  let min-chars = int(calc.clamp(room / 1em.to-absolute(), 1, 200))
+  show regex("\\S{" + str(min-chars) + ",}"): word => context if fits(word) { word } else {
+    for part in word.text.matches(regex("[^_/.,:=-]*[_/.,:=-]?")).map(m => m.text) {
+      if fits(part) { part }
+      else if part.contains(regex("^[А-Яа-яІіЇїЄєҐґ'’]+$")) { text(lang: "uk", hyphenate: true, part) }
+      else { part.clusters().join(sym.zws) }
+      sym.zws
+    }
+  }
+  it
+})
 #show figure: set block(breakable: true)
 #show heading: set block(above: 1.4em, below: 0.8em)
 #show raw.where(block: true): it => block(
